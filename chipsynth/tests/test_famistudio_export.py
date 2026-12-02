@@ -1,6 +1,8 @@
 # Copyright (C) 2026 Michael Allen Wilmes
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Writing FamiStudio text.  The reader (formats/famistudio_text.py) is the check: what is written must read back."""
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -140,76 +142,75 @@ class VersionPolicyTests(unittest.TestCase):
     def first_line(self, text):
         return text.splitlines()[0]
 
-    def test_the_default_is_one_constant(self):
-        self.assertEqual(ex.DEFAULT_VERSION, "4.5.3")
+    def test_no_version_is_written_and_the_reader_still_reads_it(self):
         rc, text = self.export()
-        self.assertIn('Version="%s"' % ex.DEFAULT_VERSION, self.first_line(text))
-
-    def test_none_leaves_the_attribute_out_and_the_reader_still_reads_it(self):
-        out, rep = ex.dump(Song.from_mml(MML).compile(), version=None)
+        self.assertEqual(rc, 0)
+        self.assertTrue(text.startswith("Project TempoMode"))
+        out, rep = ex.dump(Song.from_mml(MML).compile())
         self.assertNotIn("Version", out.splitlines()[0])
-        self.assertTrue(out.startswith("Project TempoMode"))
-        self.assertTrue(any("no Version" in n for n in rep.notes))
-        a, b, *_ = round_trip(version=None)
+        self.assertTrue(any("no Version" in n and "upgrade FamiStudio" in n for n in rep.notes))
+        a, b, *_ = round_trip()
         self.assertEqual(notes(a, 0), notes(b, 0))
         self.assertFalse(any("written by FamiStudio" in n for n in fam.load(out).report.notes))
 
-    def test_cli_none_in_any_case(self):
-        for word in ("none", "None"):
-            rc, text = self.export("--fs-version", word)
-            self.assertEqual(rc, 0)
-            self.assertNotIn("Version", self.first_line(text))
+    def test_the_version_options_are_gone(self):
+        for opt in ("--fs-version", "--fs-reference"):
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.export(opt, "4.2.0")
+        self.assertFalse(hasattr(ex, "DEFAULT_VERSION"))
+        self.assertFalse(hasattr(ex, "reference_version"))
 
-    def test_a_typed_version_is_written_as_given(self):
-        rc, text = self.export("--fs-version", "4.2.0")
-        self.assertIn('Version="4.2.0"', self.first_line(text))
 
-    def test_reference_copies_the_exact_version_string(self):
-        ref = self.tmp / "mine.txt"
-        ref.write_text('\ufeffProject Version="4.2.0b3" TempoMode="FamiStudio" Name="x"\n\tSong Name="x"\n', encoding="utf-8")
-        rc, text = self.export("--fs-reference", str(ref))
-        self.assertEqual(rc, 0)
-        self.assertIn('Version="4.2.0b3"', self.first_line(text))
-        self.assertEqual(len(fam.load(text).songs), 1)
+class RealFamiStudioFacts(unittest.TestCase):
+    """What the real FamiStudio (built from source, run headless, see PLAN-FORMATS.md section 3) did with our files."""
 
-    def test_reference_wins_over_a_typed_version(self):
-        ref = self.tmp / "mine.txt"
-        ref.write_text('Project Version="4.2.0" TempoMode="FamiStudio"\n', encoding="utf-8")
-        rc, text = self.export("--fs-version", "9.9.9", "--fs-reference", str(ref))
-        self.assertIn('Version="4.2.0"', self.first_line(text))
+    def text(self, mml_text):
+        return ex.dump(Song.from_mml(mml_text).compile())[0]
 
-    def test_reference_without_a_version_writes_none_and_says_so(self):
-        ref = self.tmp / "bare.txt"
-        ref.write_text('Project TempoMode="FamiStudio"\n', encoding="utf-8")
-        from chipsynth import exporter
-        pkg = pk.load(self.tmp / "t.csp")
-        r = exporter.export_song(pkg, "tune", self.tmp / "o.txt", fmt="famistudio", fs_reference=ref)
-        self.assertNotIn("Version", (self.tmp / "o.txt").read_text().splitlines()[0])
-        self.assertTrue(any("has no Version" in n for n in r.notes), r.notes)
+    def first_note(self, text, channel):
+        lines = text.splitlines()
+        i = next(k for k, l in enumerate(lines) if 'Channel Type="%s"' % channel in l)
+        return next(l for l in lines[i:] if l.strip().startswith("Note "))
 
-    def test_a_reference_that_is_not_famistudio_text_is_refused(self):
-        bad = self.tmp / "bad.txt"
-        bad.write_text("hello\nProject Version=\"4.2.0\"\n", encoding="utf-8")
-        from chipsynth import exporter
-        pkg = pk.load(self.tmp / "t.csp")
-        with self.assertRaisesRegex(exporter.ExportError, "not a FamiStudio text file"):
-            exporter.export_song(pkg, "tune", self.tmp / "o.txt", fmt="famistudio", fs_reference=bad)
-        self.assertFalse((self.tmp / "o.txt").exists())
-        self.assertEqual(self.export("--fs-reference", str(bad))[0], 1)
-        self.assertEqual(self.export("--fs-reference", str(self.tmp / "missing.txt"))[0], 1)
+    def test_a_squares_c4_is_written_an_octave_below_chipsynths_name_for_it(self):
+        # FamiStudio's C1 is 32.7 Hz and its pulse value 1 is that C1; chipsynth's C4 is 261.6 Hz
+        sq = self.first_note(self.text("V1: o4 c\n"), "Square1")
+        self.assertIn('Value="C3"', sq)
 
-    def test_report_says_which_stamp_and_why_another_may_be_needed(self):
-        _, rep = ex.dump(Song.from_mml(MML).compile(), version="4.5.3")
-        text = " ".join(rep.notes)
-        self.assertIn('Version="4.5.3"', text)
-        self.assertIn("reference file", text)
+    def test_the_triangle_is_written_an_octave_up_from_the_square(self):
+        tr = self.first_note(self.text("[instr]\nb wave=tri\nV3: @b o4 c\n"), "Triangle")
+        self.assertIn('Value="C4"', tr)
 
-    def test_a_file_stamped_with_a_reference_round_trips(self):
-        ref = self.tmp / "mine.txt"
-        ref.write_text('Project Version="4.2.0" TempoMode="FamiStudio"\n', encoding="utf-8")
-        rc, text = self.export("--fs-reference", str(ref), "--region", "pal")
-        back = fam.load(text)
-        self.assertTrue(any("written by FamiStudio 4.2.0" in n for n in back.report.notes))
+    def test_a_released_note_carries_a_release_frame_inside_a_longer_duration(self):
+        t = self.text("[instr]\nl wave=pulse a=0 d=4 s=8 r=6\nV1: @l l4 o4 c r2\n")
+        note = self.first_note(t, "Square1")
+        attrs = dict(a.split("=") for a in note.split()[1:])
+        dur, rel = int(attrs["Duration"].strip('"')), int(attrs["Release"].strip('"'))
+        self.assertTrue(0 < rel < dur)
+
+    def test_a_pattern_is_a_whole_number_of_groove_cycles(self):
+        # FamiStudio restarts the groove at each pattern: 16 rows of 5-5-6-5-6 ran 0.4% fast (78 ms in 19 s)
+        for bpm in (167, 117, 137):
+            t = self.text("tempo %d\nV1: l16 o4 c d e f g a b c c d e f g a b c c d e f g a b c\n" % bpm)
+            song = next(l for l in t.splitlines() if l.strip().startswith("Song "))
+            attrs = dict(a.split("=") for a in song.split()[1:] if "=" in a)
+            groove = attrs["Groove"].strip('"').split("-")
+            self.assertEqual(int(attrs["PatternLength"].strip('"')) % len(groove), 0, (bpm, groove))
+
+    def test_a_song_that_ends_inside_a_pattern_says_so(self):
+        t = self.text("tempo 120\nV1: l4 o4 c d e\n")
+        self.assertIn("PatternCustomSettings", t)
+        back = fam.load(t).songs[0]
+        notes_ = [(n.start, n.dur) for n in back.song.compile(dict(mml.builtin_library(), _mem=back.samples)).voices[0]]
+        self.assertEqual(len(notes_), 3)
+
+    def test_the_importer_cuts_a_note_at_its_release_frame(self):
+        t = self.text("[instr]\nl wave=pulse a=0 d=4 s=8 r=6\nV1: @l l4 o4 c r2\n")
+        back = fam.load(t).songs[0]
+        tune = back.song.compile(dict(mml.builtin_library(), _mem=back.samples))
+        self.assertEqual(len(tune.voices[0]), 1)
+        self.assertLessEqual(tune.voices[0][0].dur, 96 + 2)
 
 
 if __name__ == "__main__":

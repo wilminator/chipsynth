@@ -22,6 +22,7 @@ from chipsynth.synth import RATE
 
 from . import layout as L, model as M, panels, tracker as TR, ui as U
 from .filemenu import FileMenu
+from .notepanel import NotePanel
 from .prefs import Prefs
 from .tracks import Stack, clamp_height
 
@@ -59,7 +60,7 @@ class NullOut:
 TR_DIGITS = {**{getattr(pygame, "K_%d" % d): d for d in range(10)}, **{getattr(pygame, "K_KP%d" % d): d for d in range(10)}}
 
 
-class Composer(FileMenu):
+class Composer(FileMenu, NotePanel):
     def __init__(self, screen, prefs=None, packages=None, lib=None, out=None, prefs_path=None, root=None):
         self.screen = screen
         self.prefs = prefs or Prefs()
@@ -120,9 +121,10 @@ class Composer(FileMenu):
         self._stack_sel = -1                 # the voice the stack last scrolled to
         self.tr = TR.Cursor()
         self.prompt = None                   # a one-line text box: {label, text, apply}
-        self.newdlg = dict(kind=musicgen.KINDS.index("town"), mood=0, seed="1", focus="kind")   # the New dialog
+        self.newdlg = dict(kind=musicgen.KINDS.index("town"), mood=0, seed="1", focus="kind", opts=set())   # the New dialog
         self.guide = None                    # (tonic, scale name) shaded in the roll, or None
         self.imported = {}                   # samples brought in from WAV files this session
+        self.panel_ctx = None                # the note panel's last dialog: its rows, voice, tick and notes
 
     # ------------------------------------------------------------ settings
     @property
@@ -274,9 +276,9 @@ class Composer(FileMenu):
         ref = next((r for r in self.packages.songs() if r.id == song_id), None)
         return self.load_song(song, ref.title if ref else song_id, ref.path if ref else "", song_id)
 
-    def open_path(self, path, guard=True):
+    def open_path(self, path, guard=True, drum_lanes="auto"):
         if guard and self.song_dirty:
-            return self.guard_switch(lambda: self.open_path(path, guard=False))
+            return self.guard_switch(lambda: self.open_path(path, guard=False, drum_lanes=drum_lanes))
         p = Path(path)
         try:
             if p.suffix.lower() == ".csp":
@@ -289,20 +291,23 @@ class Composer(FileMenu):
                 ids = [r.id for r in self.packages.songs() if r.package == name]
                 return bool(ids) and self.open_song_id(ids[0], guard=False)
             if p.suffix.lower() in (".mid", ".midi"):
-                song = midi.from_midi(p.read_bytes())
+                info = []
+                song = midi.from_midi(p.read_bytes(), drum_lanes=drum_lanes, info=info)
                 self.say("Imported %s: %d voice%s%s. Save to keep it." % (p.name, song.voices, "" if song.voices == 1 else "s",
                          "; " + song.warnings[0] if song.warnings else ""), 8.0)
                 ok = self.load_song(song, p.stem, "")
-                if ok and song.warnings:                      # what was folded or left out (drums the kit cannot play...)
-                    self.show_report("Import of %s" % p.name, ["warning: " + w for w in song.warnings],
-                                     "Imported %s: %d voice%s, %d warning%s. Save to keep it."
-                                     % (p.name, song.voices, "" if song.voices == 1 else "s", len(song.warnings),
-                                        "" if len(song.warnings) == 1 else "s"))
+                if ok and (song.warnings or info):            # what was folded or left out, and the drum lanes used
+                    self.show_report("Import of %s" % p.name, ["warning: " + w for w in song.warnings] + info,
+                                     "Imported %s: %d voice%s%s%s. Save to keep it."
+                                     % (p.name, song.voices, "" if song.voices == 1 else "s",
+                                        ", " + info[0] if info else "",
+                                        ", %d warning%s" % (len(song.warnings), "" if len(song.warnings) == 1 else "s")
+                                        if song.warnings else ""))
                 return ok
             text = p.read_text(encoding="utf-8", errors="replace")
             song = Song.from_mml(text, self.lib)
             return self.load_song(song, song.title or p.stem, str(p))
-        except (PackageError, mml.MMLError, midi.MidiError, OSError) as e:
+        except (PackageError, mml.MMLError, midi.MidiError, OSError, ValueError) as e:
             self.say("Can't open %s: %s" % (p.name, e))
             return False
 
@@ -501,10 +506,10 @@ class Composer(FileMenu):
         elif t == pygame.KEYDOWN:
             self.on_key(e)
         elif t == getattr(pygame, "DROPFILE", -1):
-            if str(e.file).lower().endswith((".wav", ".sng", ".txt", ".fms")):
-                self.import_begin(e.file)                  # WAV / GoatTracker / FamiStudio: asks for the options it needs
+            if str(e.file).lower().endswith((".wav", ".sng", ".sf2", ".swm", ".fur", ".txt", ".fms")):
+                self.import_begin(e.file)                  # WAV / GoatTracker / SID Factory II / SID-Wizard / Furnace / FamiStudio: asks for the options it needs
             else:
-                self.open_path(e.file)
+                self.open_begin(e.file)
 
     def in_grid(self, pos):
         return self.roll is not None and L.contains(self.geo["grid"], *pos)
@@ -782,6 +787,8 @@ class Composer(FileMenu):
             self.redo()
         elif mods & pygame.KMOD_ALT and k in (pygame.K_UP, pygame.K_DOWN) and self.selection():
             self.transpose_in_key(1 if k == pygame.K_UP else -1)
+        elif k == pygame.K_e and self.roll is not None and self.ed is not None:
+            self.open_note_panel()
         elif k == pygame.K_k and self.roll is not None and self.ed is not None:
             g = self.guide
             self.ask("Key (e.g. D minor, F# dorian, off)", "%s %s" % (M.NOTE_NAMES[g[0]], g[1]) if g else "C major", self.set_key_text)
@@ -886,7 +893,7 @@ class Composer(FileMenu):
             path = filedialog.askopenfilename(title="Open a song", filetypes=[("Songs", "*.mml *.csp *.mid *.midi"), ("All files", "*.*")])
             root.destroy()
             if path:
-                self.open_path(path)
+                self.open_begin(path)
         except Exception:
             self.say("No file dialog here: drag a .mml or .csp file onto the window, or pick from Songs.")
 
@@ -1355,7 +1362,7 @@ class Composer(FileMenu):
         return bool(path) and self.export_midi(path)
 
     def export_midi(self, path):
-        """Write the song as a standard MIDI file (voices, and the kit drums of D1 / D2 as channel 10)."""
+        """Write the song as a standard MIDI file (voices, and the kit drums of every DAC lane as channel 10)."""
         if self.song is None:
             return False
         path = Path(path)
@@ -1426,6 +1433,11 @@ class Composer(FileMenu):
         self.overlay = "new"
 
     SEED_MAX = 999999
+    NEW_OPTIONS = musicgen.FX_WORDS + ("degrees", "dac", "dac-bass", "voice")      # the generator's option words (toggles in the dialog)
+
+    def new_toggle(self, word):
+        """Switch one of the generator's option words on or off in the New dialog."""
+        self.newdlg["opts"] ^= {word}
 
     def new_seed(self):
         """The dialog's seed as a number (a blank box counts as 1)."""
@@ -1440,7 +1452,8 @@ class Composer(FileMenu):
 
     def new_dialog_text(self):
         d = self.newdlg
-        return "%s %d %s" % (musicgen.KINDS[d["kind"]], self.new_seed(), musicgen.MOODS[d["mood"]])
+        words = [w for w in self.NEW_OPTIONS if w in d["opts"]]
+        return " ".join(["%s %d %s" % (musicgen.KINDS[d["kind"]], self.new_seed(), musicgen.MOODS[d["mood"]])] + words)
 
     def finish_new(self, ok):
         if not ok:
@@ -1503,6 +1516,7 @@ class Composer(FileMenu):
         seed = None
         mood = ""
         dac = {"dac": False, "dac-bass": False, "voice": False}       # words that turn the DAC parts on
+        fx, degrees = [], False                                       # the effect words, and scale-degree notes
         for w in words[1:]:
             if w.isdigit():
                 seed = int(w)
@@ -1510,15 +1524,19 @@ class Composer(FileMenu):
                 mood = w
             elif w in dac:
                 dac[w] = True
+            elif w in musicgen.FX_WORDS or w == "fx":
+                fx += musicgen.FX_WORDS if w == "fx" else [w]
+            elif w == "degrees":
+                degrees = True
             else:
-                self.say("'%s' is neither a seed number, a mood (%s) nor dac / dac-bass / voice." % (
-                    w, ", ".join(m for m in musicgen.MOODS if m)), 5.0)
+                self.say("'%s' is neither a seed number, a mood (%s), dac / dac-bass / voice, degrees nor an effect (%s, fx)." % (
+                    w, ", ".join(m for m in musicgen.MOODS if m), ", ".join(musicgen.FX_WORDS)), 6.0)
                 return False
         if seed is None:
             seed = random.randint(1, 9999)
         try:
-            song = Song.from_mml(musicgen.generate(words[0], seed, mood, dac=dac["dac"], dac_bass=dac["dac-bass"], voice=dac["voice"]),
-                                 self.lib)
+            song = Song.from_mml(musicgen.generate(words[0], seed, mood, dac=dac["dac"], dac_bass=dac["dac-bass"], voice=dac["voice"],
+                                                      fx=fx, degrees=degrees), self.lib)
         except (mml.MMLError, ValueError) as e:
             self.say("The generator failed: %s" % e)
             return False
