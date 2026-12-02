@@ -15,3 +15,7 @@ The first version published to PyPI, as it stood when packaging was added:
 * the pygame song composer (`chipsynth-composer`), with its File menu for importing and exporting.
 
 <!-- version list -->
+
+## v0.0.0 (2026-12-02)
+
+- Initial Release
