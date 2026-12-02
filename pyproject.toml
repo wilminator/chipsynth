@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chipsynth"
-version = "0.0.0"                # kept current by python-semantic-release on release; do not edit by hand
+version = "0.1.0"                # kept current by python-semantic-release on release; do not edit by hand
 description = "A small chip-style synthesizer, an MML tune language, a seeded song generator and a visual song composer."
 readme = "README.md"
 license = "GPL-3.0-or-later"
